@@ -39,7 +39,6 @@ class MainActivity : AppCompatActivity() {
     private var usbInterface: UsbInterface? = null
     private val isReading = AtomicBoolean(false)
 
-    // Tracks active notes per MIDI channel (0..15) -> set of note numbers (0..127)
     private val activeNotesByChannel = ConcurrentHashMap<Int, MutableSet<Int>>()
     private var isTestNoteHolding = false
     private val testChannel = 0
@@ -47,26 +46,30 @@ class MainActivity : AppCompatActivity() {
 
     private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            when (intent.action) {
-                ACTION_USB_PERMISSION -> {
-                    val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
-                    val device: UsbDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+            try {
+                when (intent.action) {
+                    ACTION_USB_PERMISSION -> {
+                        val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+                        val device: UsbDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+                        }
+                        if (granted && device != null) {
+                            connectToMikro(device)
+                        } else {
+                            updateStatus("USB permission denied.")
+                        }
                     }
-                    if (granted && device != null) {
-                        connectToMikro(device)
-                    } else {
-                        updateStatus("USB permission denied.")
+                    UsbManager.ACTION_USB_DEVICE_DETACHED -> {
+                        allNotesOff()
+                        stopReading()
+                        updateStatus("Mikro MK3 unplugged. Sent All Notes Off.")
                     }
                 }
-                UsbManager.ACTION_USB_DEVICE_DETACHED -> {
-                    allNotesOff()
-                    stopReading()
-                    updateStatus("Mikro MK3 unplugged. Sent All Notes Off.")
-                }
+            } catch (e: Exception) {
+                updateStatus("Receiver error: ${e.javaClass.simpleName}: ${e.message}")
             }
         }
     }
@@ -75,9 +78,17 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
 
         statusText = TextView(this).apply {
-            textSize = 18f
+            textSize = 16f
             setPadding(0, 0, 0, 24)
-            text = "Looking for Maschine Mikro MK3..."
+            text = "Starting MikroBridge..."
+        }
+
+        Thread.setDefaultUncaughtExceptionHandler { _, throwable ->
+            mainHandler.post {
+                if (::statusText.isInitialized) {
+                    statusText.text = "CRASH:\n${throwable.javaClass.simpleName}: ${throwable.message}"
+                }
+            }
         }
 
         activeNotesText = TextView(this).apply {
@@ -110,19 +121,27 @@ class MainActivity : AppCompatActivity() {
         }
         setContentView(root)
 
-        usbManager = getSystemService(Context.USB_SERVICE) as UsbManager
+        try {
+            usbManager = getSystemService(Context.USB_SERVICE) as UsbManager
 
-        val filter = IntentFilter().apply {
-            addAction(ACTION_USB_PERMISSION)
-            addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(usbReceiver, filter, RECEIVER_NOT_EXPORTED)
-        } else {
-            registerReceiver(usbReceiver, filter)
-        }
+            val permFilter = IntentFilter(ACTION_USB_PERMISSION)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(usbReceiver, permFilter, RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(usbReceiver, permFilter)
+            }
 
-        findAndRequestMikro()
+            val detachFilter = IntentFilter(UsbManager.ACTION_USB_DEVICE_DETACHED)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(usbReceiver, detachFilter, RECEIVER_EXPORTED)
+            } else {
+                registerReceiver(usbReceiver, detachFilter)
+            }
+
+            findAndRequestMikro()
+        } catch (e: Exception) {
+            updateStatus("Startup error: ${e.javaClass.simpleName}: ${e.message}")
+        }
     }
 
     override fun onPause() {
@@ -192,7 +211,6 @@ class MainActivity : AppCompatActivity() {
             }
             activeNotesByChannel[ch]?.clear()
 
-            // Standard MIDI CC 123 (All Notes Off)
             val ccStatus = (0xB0 or ch).toByte()
             MikroMidiService.sendMidiToDaw(byteArrayOf(ccStatus, 123, 0))
         }
@@ -286,7 +304,6 @@ class MainActivity : AppCompatActivity() {
                 val len = conn.bulkTransfer(inEp, buffer, buffer.size, 100)
                 if (len > 0) {
                     // Replace with real Mikro MK3 HID byte-to-note parser once test note works.
-                    // Always pair Note On with sendNoteOff(channel, note) on release.
                 }
             }
         }.start()
