@@ -29,6 +29,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusText: TextView
     private lateinit var activeNotesText: TextView
     private lateinit var testNoteButton: Button
+    private lateinit var testLedButton: Button
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ACTION_USB_PERMISSION = "com.example.mikrobridge.USB_PERMISSION"
@@ -37,7 +38,9 @@ class MainActivity : AppCompatActivity() {
 
     private var connection: UsbDeviceConnection? = null
     private var usbInterface: UsbInterface? = null
+    private var outEndpoint: UsbEndpoint? = null
     private val isReading = AtomicBoolean(false)
+    private val isLedProbeRunning = AtomicBoolean(false)
 
     private val activeNotesByChannel = ConcurrentHashMap<Int, MutableSet<Int>>()
     private var isTestNoteHolding = false
@@ -102,6 +105,11 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { toggleTestNote() }
         }
 
+        testLedButton = Button(this).apply {
+            text = "Test LEDs (Safe)"
+            setOnClickListener { runSafeLedProbe() }
+        }
+
         val panicButton = Button(this).apply {
             text = "All Notes Off (Panic)"
             setOnClickListener {
@@ -117,6 +125,7 @@ class MainActivity : AppCompatActivity() {
             addView(statusText)
             addView(activeNotesText)
             addView(testNoteButton)
+            addView(testLedButton)
             addView(panicButton)
         }
         setContentView(root)
@@ -158,6 +167,67 @@ class MainActivity : AppCompatActivity() {
         stopReading()
         try { unregisterReceiver(usbReceiver) } catch (_: Exception) {}
         super.onDestroy()
+    }
+
+    private fun runSafeLedProbe() {
+        val conn = connection
+        val intf = usbInterface
+        if (conn == null || intf == null) {
+            updateStatus("Connect Mikro MK3 first before running LED probe.")
+            return
+        }
+        if (!isLedProbeRunning.compareAndSet(false, true)) {
+            updateStatus("LED probe already running...")
+            return
+        }
+
+        mainHandler.post { testLedButton.isEnabled = false }
+        updateStatus("Running safe HID LED probe...")
+
+        Thread {
+            val results = mutableListOf<String>()
+            try {
+                val epOut = outEndpoint
+                if (epOut != null) {
+                    val size = epOut.maxPacketSize.coerceIn(1, 64)
+                    // Report ID 0x80 is commonly used on NI HID devices for LED/output frames;
+                    // keep test bounded to small buffers with short timeout.
+                    val outPacket = ByteArray(size).apply {
+                        this[0] = 0x80.toByte()
+                    }
+                    val written = conn.bulkTransfer(epOut, outPacket, outPacket.size, 200)
+                    results.add("OUT ep=${epOut.address} rc=$written")
+                } else {
+                    results.add("OUT ep=none")
+                }
+
+                // Conservative HID SET_REPORT (Output) control transfer probes
+                val ifaceId = intf.id
+                val reportIds = intArrayOf(0x80, 0x00)
+                for (repId in reportIds) {
+                    val value = (0x02 shl 8) or (repId and 0xFF) // Output report type (2)
+                    val payload = byteArrayOf(repId.toByte(), 0x00, 0x00, 0x00)
+                    val rc = conn.controlTransfer(
+                        0x21,       // Host-to-device | Class | Interface
+                        0x09,       // SET_REPORT
+                        value,
+                        ifaceId,
+                        payload,
+                        payload.size,
+                        200
+                    )
+                    results.add("CTRL(0x${repId.toString(16)}) rc=$rc")
+                }
+            } catch (e: Exception) {
+                results.add("ERR:${e.javaClass.simpleName}")
+            } finally {
+                isLedProbeRunning.set(false)
+                mainHandler.post {
+                    testLedButton.isEnabled = true
+                    statusText.text = "LED probe: ${results.joinToString(" | ")}"
+                }
+            }
+        }.start()
     }
 
     private fun toggleTestNote() {
@@ -262,18 +332,29 @@ class MainActivity : AppCompatActivity() {
 
         var foundIntf: UsbInterface? = null
         var inEndpoint: UsbEndpoint? = null
+        var foundOutEndpoint: UsbEndpoint? = null
         for (i in 0 until device.interfaceCount) {
             val intf = device.getInterface(i)
+            var intfIn: UsbEndpoint? = null
+            var intfOut: UsbEndpoint? = null
             for (e in 0 until intf.endpointCount) {
                 val ep = intf.getEndpoint(e)
                 if (ep.direction == UsbConstants.USB_DIR_IN &&
-                    ep.type == UsbConstants.USB_ENDPOINT_XFER_INT) {
-                    foundIntf = intf
-                    inEndpoint = ep
-                    break
+                    ep.type == UsbConstants.USB_ENDPOINT_XFER_INT &&
+                    intfIn == null) {
+                    intfIn = ep
+                } else if (ep.direction == UsbConstants.USB_DIR_OUT &&
+                    ep.type == UsbConstants.USB_ENDPOINT_XFER_INT &&
+                    intfOut == null) {
+                    intfOut = ep
                 }
             }
-            if (foundIntf != null) break
+            if (intfIn != null) {
+                foundIntf = intf
+                inEndpoint = intfIn
+                foundOutEndpoint = intfOut
+                break
+            }
         }
 
         if (foundIntf == null || inEndpoint == null) {
@@ -290,7 +371,8 @@ class MainActivity : AppCompatActivity() {
 
         connection = conn
         usbInterface = foundIntf
-        updateStatus("Connected to Mikro MK3! Use Test Note On (C3) to verify DAWs.")
+        outEndpoint = foundOutEndpoint
+        updateStatus("Connected to Mikro MK3! Try Test LEDs (Safe) or Test Note On (C3).")
 
         startReading(conn, inEndpoint)
     }
@@ -317,5 +399,6 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {}
         connection = null
         usbInterface = null
+        outEndpoint = null
     }
 }
