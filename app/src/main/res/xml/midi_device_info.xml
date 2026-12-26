@@ -1,1 +1,7 @@
-
+<?xml version="1.0" encoding="utf-8"?>
+<devices>
+    <device manufacturer="MikroBridge" product="Mikro MK3 Bridge">
+        <input-port name="MIDI In" />
+        <output-port name="MIDI Out" />
+    </device>
+</devices>
